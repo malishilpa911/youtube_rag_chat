@@ -1,7 +1,6 @@
 fastapi
 uvicorn[standard]
 python-dotenv
-youtube-transcript-api
 langchain
 langchain-community
 langchain-core

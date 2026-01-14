@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 from typing import Optional
@@ -9,12 +10,6 @@ from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import PromptTemplate
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_groq import ChatGroq
-from youtube_transcript_api import (
-    YouTubeTranscriptApi,
-    TranscriptsDisabled,
-    NoTranscriptFound,
-    VideoUnavailable,
-)
 
 _DEFAULT_MODEL = "all-MiniLM-L6-v2"
 _DEFAULT_CHUNK_SIZE = 1000
@@ -56,27 +51,22 @@ def _get_llm() -> ChatGroq:
     return _LLM
 
 
-def _fetch_transcript(video_id: str) -> str:
-    try:
-        transcript_list = YouTubeTranscriptApi().fetch(
-            video_id,
-            languages=["en"]
-        )
-
-        transcript_text = " ".join(chunk.text for chunk in transcript_list)
-        return transcript_text
-
-    except TranscriptsDisabled:
-        raise ValueError("Transcript not available for this video")
-
-    except Exception as e:
-        raise ValueError(str(e))
+def _normalize_transcript(transcript_text: Optional[str]) -> str:
+    if not transcript_text:
+        return ""
+    cleaned = " ".join(transcript_text.split())
+    return cleaned.strip()
 
 
+def _get_cache_key(video_id: str, transcript_text: str) -> str:
+    # Cache per video + transcript to avoid stale results when captions change.
+    transcript_hash = hashlib.sha1(transcript_text.encode("utf-8")).hexdigest()
+    return f"{video_id}:{transcript_hash}"
 
-def _get_vector_store(video_id: str, transcript_text: str) -> FAISS:
+
+def _get_vector_store(cache_key: str, transcript_text: str) -> FAISS:
     with _CACHE_LOCK:
-        cached = _VECTOR_STORE_CACHE.get(video_id)
+        cached = _VECTOR_STORE_CACHE.get(cache_key)
         if cached is not None:
             return cached
 
@@ -90,31 +80,35 @@ def _get_vector_store(video_id: str, transcript_text: str) -> FAISS:
     vector_store = FAISS.from_documents(documents, _get_embeddings())
 
     with _CACHE_LOCK:
-        _VECTOR_STORE_CACHE[video_id] = vector_store
+        _VECTOR_STORE_CACHE[cache_key] = vector_store
 
     return vector_store
 
 
-def answer_question(video_id: str, question: str) -> str:
+def answer_question(video_id: str, question: str, transcript_text: Optional[str]) -> str:
     if not video_id or not question:
         return "Please provide both a video_id and a question."
 
-    transcript_text = _fetch_transcript(video_id)
-    if transcript_text is None:
+    transcript_text = _normalize_transcript(transcript_text)
+    if not transcript_text:
         return "Transcript not available for this video."
 
-    vector_store = _get_vector_store(video_id, transcript_text)
-    retriever = vector_store.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": _DEFAULT_K},
-    )
+    try:
+        cache_key = _get_cache_key(video_id, transcript_text)
+        vector_store = _get_vector_store(cache_key, transcript_text)
+        retriever = vector_store.as_retriever(
+            search_type="similarity",
+            search_kwargs={"k": _DEFAULT_K},
+        )
 
-    retrieved_docs = retriever.invoke(question)
-    if not retrieved_docs:
-        return "I don't know."
+        retrieved_docs = retriever.invoke(question)
+        if not retrieved_docs:
+            return "I don't know."
 
-    context_text = "\n\n".join(doc.page_content for doc in retrieved_docs)
-    final_prompt = _PROMPT.format(context=context_text, question=question)
-    response = _get_llm().invoke(final_prompt)
+        context_text = "\n\n".join(doc.page_content for doc in retrieved_docs)
+        final_prompt = _PROMPT.format(context=context_text, question=question)
+        response = _get_llm().invoke(final_prompt)
 
-    return response.content.strip()
+        return response.content.strip()
+    except Exception:
+        return "Sorry, I ran into an issue while answering that question."
